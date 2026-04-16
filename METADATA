@@ -5,11 +5,12 @@ third_party {
     type: HOMEPAGE
     value: "http://jcommander.org/"
   }
-  url {
-    type: GIT
+  identifier {
+    type: "Git"
     value: "https://github.com/cbeust/jcommander.git"
+    version: "453bb0178575a16d0aaebda07d5b8a8f19034e59"
+    closest_version: "1.71"
   }
-  version: "1.71"
   license_type: NOTICE
   last_upgrade_date {
     year: 2020
