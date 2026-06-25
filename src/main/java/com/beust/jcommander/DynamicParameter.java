@@ -47,4 +47,17 @@ public @interface DynamicParameter {
   String assignment() default "=";
 
   Class<? extends IValueValidator>[] validateValueWith() default NoValueValidator.class;
+
+  /**
+   * If specified, this number will be used to order the description of this parameter when usage() is invoked.
+   * @return
+   */
+  int order() default -1;
+
+  /**
+   * If specified, the category name will be used to order the description of this parameter when usage() is invoked before the number order() is used.
+   * @return (default or specified) category name
+   */
+  String category() default "";
+
 }

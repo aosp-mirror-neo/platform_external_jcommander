@@ -29,14 +29,17 @@ import com.beust.jcommander.converters.ISO8601DateConverter;
 import com.beust.jcommander.converters.IntegerConverter;
 import com.beust.jcommander.converters.LongConverter;
 import com.beust.jcommander.converters.StringConverter;
+import com.beust.jcommander.converters.PathConverter;
 import com.beust.jcommander.converters.URIConverter;
 import com.beust.jcommander.converters.URLConverter;
 
 import java.io.File;
+import java.lang.NoClassDefFoundError;
 import java.math.BigDecimal;
 import java.util.Date;
 import java.net.URI;
 import java.net.URL;
+import java.nio.file.Path;
 import java.util.Map;
 
 public class DefaultConverterFactory implements IStringConverterFactory {
@@ -65,10 +68,8 @@ public class DefaultConverterFactory implements IStringConverterFactory {
     classConverters.put(URL.class, URLConverter.class);
 
     try {
-      Class<?> pathClass = Class.forName("java.nio.file.Path");
-      Class<?> pathConverterClass = Class.forName("com.beust.jcommander.converters.PathConverter");
-      classConverters.put(pathClass, (Class<? extends IStringConverter<?>>)pathConverterClass);
-    } catch (ClassNotFoundException ex) {
+      classConverters.put(Path.class, PathConverter.class);
+    } catch (NoClassDefFoundError ex) {
       // skip if class is not present (e.g. on Android)
     }
   }

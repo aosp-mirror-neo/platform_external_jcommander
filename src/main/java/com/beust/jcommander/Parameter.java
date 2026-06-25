@@ -47,6 +47,11 @@ public @interface Parameter {
   String description() default "";
 
   /**
+   * Description of default value.
+   */
+  String defaultValueDescription() default "";
+
+  /**
    * Whether this option is required.
    */
   boolean required() default false;
@@ -60,7 +65,8 @@ public @interface Parameter {
    * How many parameter values this parameter will consume. For example,
    * an arity of 2 will allow "-pair value1 value2".
    */
-  int arity() default -1;
+  public static int DEFAULT_ARITY = -1;
+  int arity() default DEFAULT_ARITY;
 
   /**
    * If true, this parameter is a password and it will be prompted on the console
@@ -69,15 +75,15 @@ public @interface Parameter {
   boolean password() default false;
 
   /**
-   * The string converter to use for this field. If the field is of type <tt>List</tt>
-   * and not <tt>listConverter</tt> attribute was specified, JCommander will split
+   * The string converter to use for this field. If the field is of type List
+   * and not listConverter attribute was specified, JCommander will split
    * the input in individual values and convert each of them separately.
    */
   Class<? extends IStringConverter<?>> converter() default NoConverter.class;
 
   /**
    * The list string converter to use for this field. If it's specified, the
-   * field has to be of type <tt>List</tt> and the converter needs to return
+   * field has to be of type List and the converter needs to return
    * a List that's compatible with that type.
    */
   Class<? extends IStringConverter<?>> listConverter() default NoConverter.class;
@@ -103,7 +109,7 @@ public @interface Parameter {
   boolean variableArity() default false;
 
   /**
-   * What splitter to use (applicable only on fields of type <tt>List</tt>). By default,
+   * What splitter to use (applicable only on fields of type List). By default,
    * a comma separated splitter will be used.
    */
   Class<? extends IParameterSplitter> splitter() default CommaParameterSplitter.class;
@@ -131,5 +137,11 @@ public @interface Parameter {
    * @return
    */
   int order() default -1;
+
+  /**
+   * If specified, the category name will be used to order the description of this parameter when usage() is invoked before the number order() is used.
+   * @return (default or specified) category name
+   */
+  String category() default "";
   
 }

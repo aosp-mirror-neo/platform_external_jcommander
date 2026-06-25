@@ -47,7 +47,7 @@ public @interface Parameters {
   /**
    * If the annotated class was added to {@link JCommander} as a command with
    * {@link JCommander#addCommand}, then this string will be displayed in the
-   * description when @{link JCommander#usage} is invoked.
+   * description when {@link JCommander#usage} is invoked.
    */
   String commandDescription() default "";
 
@@ -65,4 +65,10 @@ public @interface Parameters {
    * If true, this command won't appear in the usage().
    */
   boolean hidden() default false;
+
+  /**
+   * Validate the value for all parameters.
+   */
+  Class<? extends IParametersValidator>[] parametersValidators() default {};
+
 }

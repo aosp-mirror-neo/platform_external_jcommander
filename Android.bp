@@ -61,16 +61,10 @@ java_library_static {
     sdk_version: "core_current",
 
     srcs: ["src/main/**/*.java"],
-    target: {
-        android: {
-            // Filter out PathConverter since android is missing java.nio.file APIs.
-            exclude_srcs: ["src/main/**/PathConverter.java"],
-        },
-    },
 
     errorprone: {
         javacflags: [
-            "-Xep:CollectionIncompatibleType:WARN",  // b/74215153
+            "-Xep:CollectionIncompatibleType:WARN", // b/74215153
         ],
-    }
+    },
 }
