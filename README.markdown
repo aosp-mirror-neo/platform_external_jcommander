@@ -31,7 +31,10 @@ and how you use it:
 JCommanderTest jct = new JCommanderTest();
 String[] argv = { "-log", "2", "-groups", "unit1,unit2,unit3",
                     "-debug", "-Doption=value", "a", "b", "c" };
-new JCommander(jct, argv);
+JCommander.newBuilder()
+  .addObject(jct)
+  .build()
+  .parse(argv);
 
 Assert.assertEquals(2, jct.verbose.intValue());
 Assert.assertEquals("unit1,unit2,unit3", jct.groups);
@@ -40,11 +43,11 @@ Assert.assertEquals("value", jct.dynamicParams.get("option"));
 Assert.assertEquals(Arrays.asList("a", "b", "c"), jct.parameters);
 ```
 
-The full doc is available at [http://jcommander.org](http://jcommander.org).
+The full doc is available at [https://jcommander.org](https://jcommander.org).
 
 ## Building JCommander
 
 ```
-./kobaltw assemble
+./gradlew assemble
 ```
 

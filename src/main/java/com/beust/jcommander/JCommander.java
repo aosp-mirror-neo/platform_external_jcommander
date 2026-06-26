@@ -18,6 +18,7 @@
 
 package com.beust.jcommander;
 
+import com.beust.jcommander.parser.DefaultParameterizedParser;
 import com.beust.jcommander.FuzzyMap.IKey;
 import com.beust.jcommander.converters.*;
 import com.beust.jcommander.internal.*;
@@ -42,10 +43,12 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * or an instance of Iterable. In the case of an array or Iterable, JCommander will collect
  * the \@Parameter annotations from all the objects passed in parameter.
  *
- * @author Cedric Beust <cedric@beust.com>
+ * @author Cedric Beust &lt;cedric@beust.com&gt;
  */
 public class JCommander {
     public static final String DEBUG_PROPERTY = "jcommander.debug";
+    
+    protected IParameterizedParser parameterizedParser = new DefaultParameterizedParser();
 
     /**
      * A map to look up parameter description per option name.
@@ -57,25 +60,63 @@ public class JCommander {
      */
     private List<Object> objects = Lists.newArrayList();
 
-    private boolean firstTimeMainParameter = true;
+    /**
+     * Description of a main parameter, which can be either a list of string or a single field. Both
+     * are subject to converters before being returned to the user.
+     */
+    static class MainParameter implements IMainParameter {
+        /**
+         * This field/method will contain whatever command line parameter is not an option.
+         */
+        Parameterized parameterized;
+
+        /**
+         * The object on which we found the main parameter field.
+         */
+        Object object;
+
+        /**
+         * The annotation found on the main parameter field.
+         */
+        private Parameter annotation;
+
+        private ParameterDescription description;
+        /**
+         * Non null if the main parameter is a List<String>.
+         */
+        private List<Object> multipleValue = null;
+
+        /**
+         * The value of the single field, if it's not a List<String>.
+         */
+        private Object singleValue = null;
+
+        private boolean firstTimeMainParameter = true;
+
+        @Override
+        public ParameterDescription getDescription() {
+            return description;
+        }
+
+        public void addValue(Object convertedValue) {
+            if (multipleValue != null) {
+                multipleValue.add(convertedValue);
+            } else if (singleValue != null) {
+                throw new ParameterException("Only one main parameter allowed but found several: "
+                    + "\"" + singleValue + "\" and \"" + convertedValue + "\"");
+            } else {
+                singleValue = convertedValue;
+                parameterized.set(object, convertedValue);
+            }
+        }
+    }
 
     /**
-     * This field/method will contain whatever command line parameter is not an option.
-     * It is expected to be a List<String>.
+     * The usage formatter to use in {@link #usage()}.
      */
-    private Parameterized mainParameter = null;
+    private IUsageFormatter usageFormatter = new DefaultUsageFormatter(this);
 
-    /**
-     * The object on which we found the main parameter field.
-     */
-    private Object mainParameterObject;
-
-    /**
-     * The annotation found on the main parameter field.
-     */
-    private Parameter mainParameterAnnotation;
-
-    private ParameterDescription mainParameterDescription;
+    private MainParameter mainParameter = null;
 
     /**
      * A set of all the parameterizeds that are required. During the reflection phase,
@@ -86,6 +127,11 @@ public class JCommander {
      * thrown.
      */
     private Map<Parameterized, ParameterDescription> requiredFields = Maps.newHashMap();
+
+    /**
+     * A set of all the parameters validators to be applied.
+     */
+    private Set<IParametersValidator> parametersValidators = Sets.newHashSet();
 
     /**
      * A map of all the parameterized fields/methods.
@@ -119,7 +165,7 @@ public class JCommander {
 
     private List<String> unknownArgs = Lists.newArrayList();
 
-    private static Console console;
+    private Console console;
 
     private final Options options;
 
@@ -139,10 +185,14 @@ public class JCommander {
                 = new Comparator<ParameterDescription>() {
             @Override
             public int compare(ParameterDescription p0, ParameterDescription p1) {
-                Parameter a0 = p0.getParameterAnnotation();
-                Parameter a1 = p1.getParameterAnnotation();
+                WrappedParameter a0 = p0.getParameter();
+                WrappedParameter a1 = p1.getParameter();
+                if (a0 != null && a1 != null && !a0.category().equals(a1.category())) {
+                    return a0.category().compareTo(a1.category());
+                }
                 if (a0 != null && a0.order() != -1 && a1 != null && a1.order() != -1) {
-                    return Integer.compare(a0.order(), a1.order());
+                    int comp = Integer.compare(a0.order(), a1.order());
+                    return comp != 0 ? comp : p0.getLongestName().compareTo(p1.getLongestName());
                 } else if (a0 != null && a0.order() != -1) {
                     return -1;
                 } else if (a1 != null && a1.order() != -1) {
@@ -171,7 +221,9 @@ public class JCommander {
             throw new NullPointerException("options");
         }
         this.options = options;
-        addConverterFactory(new DefaultConverterFactory());
+        if (options.converterInstanceFactories.isEmpty()) {
+            addConverterFactory(new DefaultConverterFactory());
+        }
     }
 
     /**
@@ -225,6 +277,10 @@ public class JCommander {
         parse(args);
     }
 
+  public void setParameterizedParser(IParameterizedParser parameterizedParser) {
+    this.parameterizedParser = parameterizedParser;
+  }    
+    
     /**
      * Disables expanding {@code @file}.
      *
@@ -235,12 +291,17 @@ public class JCommander {
         options.expandAtSign = expandAtSign;
     }
 
-    public static Console getConsole() {
+    public void setConsole(Console console) { this.console = console; }
+
+    /**
+     * @return a wrapper for a {@link java.io.PrintStream}, typically {@link System#out}.
+     */
+    public synchronized Console getConsole() {
         if (console == null) {
             try {
                 Method consoleMethod = System.class.getDeclaredMethod("console");
                 Object console = consoleMethod.invoke(null);
-                JCommander.console = new JDK6Console(console);
+                this.console = new JDK6Console(console);
             } catch (Throwable t) {
                 console = new DefaultConsole();
             }
@@ -304,22 +365,13 @@ public class JCommander {
 
     private void parse(boolean validate, String... args) {
         StringBuilder sb = new StringBuilder("Parsing \"");
-        sb.append(join(args).append("\"\n  with:").append(join(objects.toArray())));
+        sb.append(Strings.join(" ", args)).append("\"\n  with:").append(Strings.join(" ", objects.toArray()));
         p(sb.toString());
 
         if (descriptions == null) createDescriptions();
         initializeDefaultValues();
         parseValues(expandArgs(args), validate);
         if (validate) validateOptions();
-    }
-
-    private StringBuilder join(Object[] args) {
-        StringBuilder result = new StringBuilder();
-        for (int i = 0; i < args.length; i++) {
-            if (i > 0) result.append(" ");
-            result.append(args[i]);
-        }
-        return result;
     }
 
     private void initializeDefaultValues() {
@@ -335,7 +387,8 @@ public class JCommander {
     }
 
     /**
-     * Make sure that all the required parameters have received a value.
+     * Make sure that all the required parameters have received a value and that
+     * all provided parameters have a value compliant to all given rules.
      */
     private void validateOptions() {
         // No validation if we found a help parameter
@@ -346,20 +399,45 @@ public class JCommander {
         if (!requiredFields.isEmpty()) {
             List<String> missingFields = new ArrayList<>();
             for (ParameterDescription pd : requiredFields.values()) {
-                missingFields.add("[" + String.join(" | ", pd.getParameter().names()) + "]");
+                missingFields.add("[" + Strings.join(" | ", pd.getParameter().names()) + "]");
             }
-            String message = String.join(", ", missingFields);
+            String message = Strings.join(", ", missingFields);
             throw new ParameterException("The following "
                     + pluralize(requiredFields.size(), "option is required: ", "options are required: ")
                     + message);
         }
 
-        if (mainParameterDescription != null) {
+        if (mainParameter != null && mainParameter.description != null) {
+            ParameterDescription mainParameterDescription = mainParameter.description;
+            // Make sure we have a main parameter if it was required
             if (mainParameterDescription.getParameter().required() &&
                     !mainParameterDescription.isAssigned()) {
                 throw new ParameterException("Main parameters are required (\""
                         + mainParameterDescription.getDescription() + "\")");
             }
+
+            // If the main parameter has an arity, make sure the correct number of parameters was passed
+            int arity = mainParameterDescription.getParameter().arity();
+            if (arity != Parameter.DEFAULT_ARITY) {
+                Object value = mainParameterDescription.getParameterized().get(mainParameter.object);
+                if (List.class.isAssignableFrom(value.getClass())) {
+                    int size = ((List<?>) value).size();
+                    if (size != arity) {
+                        throw new ParameterException("There should be exactly " + arity + " main parameters but "
+                                + size + " were found");
+                    }
+                }
+
+            }
+        }
+
+        Map<String, Object> nameValuePairs = Maps.newHashMap();
+        for (ParameterDescription pd : fields.values()) {
+            nameValuePairs.put(pd.getLongestName(), pd.getValue());
+        }
+
+        for (IParametersValidator parametersValidator : parametersValidators) {
+            parametersValidator.validate(nameValuePairs);
         }
     }
 
@@ -379,17 +457,11 @@ public class JCommander {
         List<String> vResult1 = Lists.newArrayList();
 
         //
-        // Expand @
+        // Expand dynamic args
         //
         for (String arg : originalArgv) {
-
-            if (arg.startsWith("@") && options.expandAtSign) {
-                String fileName = arg.substring(1);
-                vResult1.addAll(readFile(fileName));
-            } else {
-                List<String> expanded = expandDynamicArg(arg);
-                vResult1.addAll(expanded);
-            }
+            List<String> expanded = expandDynamicArg(arg);
+            vResult1.addAll(expanded);
         }
 
         // Expand separators
@@ -418,7 +490,7 @@ public class JCommander {
         for (ParameterDescription pd : descriptions.values()) {
             if (pd.isDynamicParameter()) {
                 for (String name : pd.getParameter().names()) {
-                    if (arg.startsWith(name) && !arg.equals(name)) {
+                    if (arg.startsWith(name) && !arg.equals(name) && arg.contains(pd.getParameter().getAssignment())) {
                         return Arrays.asList(name, arg.substring(name.length()));
                     }
                 }
@@ -454,7 +526,10 @@ public class JCommander {
     }
 
     private boolean isOption(String passedArg) {
-        if (options.acceptUnknownOptions) return true;
+        return (options.acceptUnknownOptions) || isNamedOption(passedArg);
+    }
+
+    private boolean isNamedOption(String passedArg) {
 
         String arg = options.caseSensitiveOptions ? passedArg : passedArg.toLowerCase();
 
@@ -464,13 +539,16 @@ public class JCommander {
         for (IKey key : commands.keySet()) {
             if (matchArg(arg, key)) return true;
         }
+        for (IKey key : aliasMap.keySet()) {
+            if (matchArg(arg, key)) return true;
+        }
 
         return false;
     }
 
     private ParameterDescription getPrefixDescriptionFor(String arg) {
         for (Map.Entry<IKey, ParameterDescription> es : descriptions.entrySet()) {
-            if (arg.startsWith(es.getKey().getName())) return es.getValue();
+            if (Strings.startsWith(arg, es.getKey().getName(), options.caseSensitiveOptions)) return es.getValue();
         }
 
         return null;
@@ -511,8 +589,8 @@ public class JCommander {
             // Read through file one line at time. Print line # and line
             while ((line = bufRead.readLine()) != null) {
                 // Allow empty lines and # comments in these at files
-                if (line.length() > 0 && !line.trim().startsWith("#")) {
-                    result.add(line);
+                if (!line.isEmpty() && !line.trim().startsWith("#")) {
+                    result.addAll(Arrays.asList(line.split("\\s")));
                 }
             }
         } catch (IOException e) {
@@ -536,7 +614,7 @@ public class JCommander {
     /**
      * Create the ParameterDescriptions for all the \@Parameter found.
      */
-    private void createDescriptions() {
+    public void createDescriptions() {
         descriptions = Maps.newHashMap();
 
         for (Object object : objects) {
@@ -547,7 +625,20 @@ public class JCommander {
     private void addDescription(Object object) {
         Class<?> cls = object.getClass();
 
-        List<Parameterized> parameterizeds = Parameterized.parseArg(object);
+        Parameters parameters = cls.getAnnotation(Parameters.class);
+        if (parameters != null) {
+            Class<? extends IParametersValidator>[] parametersValidatorClasses = parameters.parametersValidators();
+                for (Class<? extends IParametersValidator> parametersValidatorClass : parametersValidatorClasses) {
+                try {
+                    IParametersValidator parametersValidator = parametersValidatorClass.getDeclaredConstructor().newInstance();
+                    parametersValidators.add(parametersValidator);
+                } catch (ReflectiveOperationException e) {
+                    throw new ParameterException("Cannot instantiate rule: " + parametersValidatorClass, e);
+                }
+            }
+        }
+
+        List<Parameterized> parameterizeds = parameterizedParser.parseArg(object);
         for (Parameterized parameterized : parameterizeds) {
             WrappedParameter wp = parameterized.getWrappedParameter();
             if (wp != null && wp.getParameter() != null) {
@@ -562,10 +653,11 @@ public class JCommander {
                         throw new ParameterException("Only one @Parameter with no names attribute is"
                                 + " allowed, found:" + mainParameter + " and " + parameterized);
                     }
-                    mainParameter = parameterized;
-                    mainParameterObject = object;
-                    mainParameterAnnotation = p;
-                    mainParameterDescription =
+                    mainParameter = new MainParameter();
+                    mainParameter.parameterized = parameterized;
+                    mainParameter.object = object;
+                    mainParameter.annotation = p;
+                    mainParameter.description =
                             new ParameterDescription(object, p, parameterized, options.bundle, this);
                 } else {
                     ParameterDescription pd =
@@ -637,6 +729,30 @@ public class JCommander {
         boolean isDashDash = false; // once we encounter --, everything goes into the main parameter
         while (i < args.length && !commandParsed) {
             String arg = args[i];
+
+            // 
+            // Expand @
+            // 
+            if (arg.startsWith("@") && options.expandAtSign) {
+                String fileName = arg.substring(1);
+                List<String> fileArgs = readFile(fileName);
+                
+                // Create a new array to hold the expanded arguments
+                String[] newArgs = new String[args.length + fileArgs.size() - 1];
+
+                // Copy the existing arguments before the '@' argument
+                System.arraycopy(args, 0, newArgs, 0, i);
+
+                // Copy the arguments from the file
+                System.arraycopy(fileArgs.toArray(), 0, newArgs, i, fileArgs.size());
+
+                // Copy the remaining arguments after the '@' argument
+                System.arraycopy(args, i + 1, newArgs, i + fileArgs.size(), args.length - i - 1);
+
+                args = newArgs;
+                continue;
+            }
+
             String a = trim(arg);
             args[i] = a;
             p("Parsing arg: " + a);
@@ -666,12 +782,8 @@ public class JCommander {
 
                             // Boolean, set to true as soon as we see it, unless it specified
                             // an arity of 1, in which case we need to read the next value
-                            if ((fieldType == boolean.class || fieldType == Boolean.class)
-                                    && pd.getParameter().arity() == -1) {
-                                // Flip the value this boolean was initialized with
-                                Boolean value = (Boolean) pd.getParameterized().get(pd.getObject());
-                                pd.addValue(value ? "false" : "true");
-                                requiredFields.remove(pd.getParameterized());
+                            if (pd.getParameter().arity() == -1 && isBooleanType(fieldType)) {
+                                handleBooleanOption(pd, fieldType);
                             } else {
                                 increment = processFixedArity(args, i, pd, validate, fieldType);
                             }
@@ -704,26 +816,36 @@ public class JCommander {
                     //
                     // Regular (non-command) parsing
                     //
-                    List mp = getMainParameter(arg);
+                    initMainParameterValue(arg);
                     String value = a; // If there's a non-quoted version, prefer that one
-                    Object convertedValue = value;
 
-                    if (mainParameter.getGenericType() instanceof ParameterizedType) {
-                        ParameterizedType p = (ParameterizedType) mainParameter.getGenericType();
-                        Type cls = p.getActualTypeArguments()[0];
-                        if (cls instanceof Class) {
-                            convertedValue = convertValue(mainParameter, (Class) cls, null, value);
-                        }
-                    }
-                    
-                    for(final Class<? extends IParameterValidator> validator : mainParameterAnnotation.validateWith() ) {
-                        ParameterDescription.validateParameter(mainParameterDescription,
-                        	validator,
+                    for(final Class<? extends IParameterValidator> validator : mainParameter.annotation.validateWith()
+                            ) {
+                        mainParameter.description.validateParameter(validator,
                             "Default", value);
                     }
 
-                    mainParameterDescription.setAssigned(true);
-                    mp.add(convertedValue);
+                    Object convertedValue = value;
+
+                    // Fix
+                    // Main parameter doesn't support Converter
+                    // https://github.com/cbeust/jcommander/issues/380
+                    if (mainParameter.annotation.converter() != null && mainParameter.annotation.converter() != NoConverter.class){
+                        convertedValue = convertValue(mainParameter.parameterized, mainParameter.parameterized.getType(), null, value);
+                    }
+
+                    Type genericType = mainParameter.parameterized.getGenericType();
+                    if (genericType instanceof ParameterizedType) {
+                        ParameterizedType p = (ParameterizedType) genericType;
+                        Type cls = p.getActualTypeArguments()[0];
+                        if (cls instanceof Class) {
+                            convertedValue = convertValue(mainParameter.parameterized, (Class) cls, null, value);
+                        }
+                    }
+
+
+                    mainParameter.description.setAssigned(true);
+                    mainParameter.addValue(convertedValue);
                 } else {
                     //
                     // Command parsing
@@ -750,8 +872,30 @@ public class JCommander {
             if (parameterDescription.isAssigned()) {
                 fields.get(parameterDescription.getParameterized()).setAssigned(true);
             }
+
+            // if the parameter has a default value (not the one assigned by DefaultProvider
+            // but the one assigned on the variable initialization), make it as assigned and
+            // remove it from the list of parameters to be required
+            if (parameterDescription.getDefault() != null && !parameterDescription.getParameterized().getType().isPrimitive()) {
+                requiredFields.remove(parameterDescription.getParameterized());
+            }
         }
 
+    }
+
+    private boolean isBooleanType(Class<?> fieldType) {
+      return Boolean.class.isAssignableFrom(fieldType) || boolean.class.isAssignableFrom(fieldType);
+    }
+
+    private void handleBooleanOption(ParameterDescription pd, Class<?> fieldType) {
+      // Flip the value this boolean was initialized with
+      Boolean value = (Boolean) pd.getParameterized().get(pd.getObject());
+      if(value != null) {
+          pd.addValue(value ? "false" : "true");
+      } else if (!fieldType.isPrimitive()) {
+          pd.addValue("true");
+      }
+      requiredFields.remove(pd.getParameterized());
     }
 
     private class DefaultVariableArity implements IVariableArity {
@@ -759,7 +903,8 @@ public class JCommander {
         @Override
         public int processVariableArity(String optionName, String[] options) {
             int i = 0;
-            while (i < options.length && !isOption(options[i])) {
+            // For variableArity we consume everything until we hit a known parameter
+            while (i < options.length && !isNamedOption(options[i])) {
                 i++;
             }
             return i;
@@ -828,23 +973,17 @@ public class JCommander {
         int index = originalIndex;
         String arg = args[index];
         // Special case for boolean parameters of arity 0
-        if (arity == 0 &&
-                (Boolean.class.isAssignableFrom(fieldType)
-                        || boolean.class.isAssignableFrom(fieldType))) {
-            // Flip the value this boolean was initialized with
-            Boolean value = (Boolean) pd.getParameterized().get(pd.getObject());
-            pd.addValue(value ? "false" : "true");
-            requiredFields.remove(pd.getParameterized());
+        if (arity == 0 && isBooleanType(fieldType)) {
+            handleBooleanOption(pd, fieldType);
         } else if (arity == 0) {
             throw new ParameterException("Expected a value after parameter " + arg);
-
         } else if (index < args.length - 1) {
             int offset = "--".equals(args[index + 1]) ? 1 : 0;
 
             Object finalValue = null;
             if (index + arity < args.length) {
                 for (int j = 1; j <= arity; j++) {
-                    String value = trim(args[index + j + offset]);
+                    String value = args[index + j + offset];
                     finalValue = pd.addValue(arg, value, false, validate, j - 1);
                     requiredFields.remove(pd.getParameterized());
                 }
@@ -881,37 +1020,43 @@ public class JCommander {
     }
 
     /**
-     * @return the field that's meant to receive all the parameters that are not options.
-     *
-     * @param arg the arg that we're about to add (only passed here to output a meaningful
-     * error message).
+     * Init the main parameter with the given arg. Note that the main parameter can be either a List<String>
+     * or a single value.
      */
-    private List<?> getMainParameter(String arg) {
+    private void initMainParameterValue(String arg) {
         if (mainParameter == null) {
             throw new ParameterException(
                     "Was passed main parameter '" + arg + "' but no main parameter was defined in your arg class");
         }
 
-        List<?> result = (List<?>) mainParameter.get(mainParameterObject);
-        if (result == null) {
-            result = Lists.newArrayList();
-            if (!List.class.isAssignableFrom(mainParameter.getType())) {
-                throw new ParameterException("Main parameter field " + mainParameter
-                        + " needs to be of type List, not " + mainParameter.getType());
+        Object object = mainParameter.parameterized.get(mainParameter.object);
+        Class<?> type = mainParameter.parameterized.getType();
+
+        // If it's a List<String>, we might need to create that list and then add the value to it.
+        if (List.class.isAssignableFrom(type)) {
+            List result;
+            if (object == null) {
+                result = Lists.newArrayList();
+            } else {
+                result = (List) object;
             }
-            mainParameter.set(mainParameterObject, result);
+
+            if (mainParameter.firstTimeMainParameter) {
+                result.clear();
+                mainParameter.firstTimeMainParameter = false;
+            }
+
+            mainParameter.multipleValue = result;
+            mainParameter.parameterized.set(mainParameter.object, result);
         }
-        if (firstTimeMainParameter) {
-            result.clear();
-            firstTimeMainParameter = false;
-        }
-        return result;
+
     }
 
     public String getMainParameterDescription() {
         if (descriptions == null) createDescriptions();
-        return mainParameterAnnotation != null ? mainParameterAnnotation.description()
-                : null;
+    return mainParameter == null
+        ? null
+        : mainParameter.annotation != null ? mainParameter.annotation.description() : null;
     }
 
     /**
@@ -929,6 +1074,13 @@ public class JCommander {
     }
 
     /**
+     * Get the program display name (used only in the usage).
+     */
+    public String getProgramDisplayName() {
+        return programName == null ? null : programName.getDisplayName();
+    }
+
+    /**
      * Set the program name
      *
      * @param name    program name
@@ -939,11 +1091,20 @@ public class JCommander {
     }
 
     /**
+     * Prints the usage on {@link #getConsole()} using the underlying {@link #usageFormatter}.
+     */
+    public void usage() {
+        StringBuilder sb = new StringBuilder();
+        usageFormatter.usage(sb);
+        getConsole().println(sb.toString());
+    }
+    
+    /**
      * Display the usage for this command.
      */
     public void usage(String commandName) {
         StringBuilder sb = new StringBuilder();
-        usage(commandName, sb);
+        usageFormatter.usage(commandName, sb);
         getConsole().println(sb.toString());
     }
 
@@ -951,7 +1112,7 @@ public class JCommander {
      * Store the help for the command in the passed string builder.
      */
     public void usage(String commandName, StringBuilder out) {
-        usage(commandName, out, "");
+        usageFormatter.usage(commandName, out, "");
     }
 
     /**
@@ -959,64 +1120,51 @@ public class JCommander {
      * every line with "indent".
      */
     public void usage(String commandName, StringBuilder out, String indent) {
-        String description = getCommandDescription(commandName);
-        JCommander jc = findCommandByAlias(commandName);
-        if (description != null) {
-            out.append(indent).append(description);
-            out.append("\n");
-        }
-        jc.usage(out, indent);
+        usageFormatter.usage(commandName, out, indent);
+    }
+    
+    /**
+     * Store the help in the passed string builder.
+     */
+    public void usage(StringBuilder out) {
+        usageFormatter.usage(out, "");
+    }
+
+    public void usage(StringBuilder out, String indent) {
+        usageFormatter.usage(out, indent);
     }
 
     /**
-     * @return the description of the command.
-     */
-    public String getCommandDescription(String commandName) {
-        JCommander jc = findCommandByAlias(commandName);
-        if (jc == null) {
-            throw new ParameterException("Asking description for unknown command: " + commandName);
-        }
-
-        Object arg = jc.getObjects().get(0);
-        Parameters p = arg.getClass().getAnnotation(Parameters.class);
-        ResourceBundle bundle = null;
-        String result = null;
-        if (p != null) {
-            result = p.commandDescription();
-            String bundleName = p.resourceBundle();
-            if (!"".equals(bundleName)) {
-                bundle = ResourceBundle.getBundle(bundleName, Locale.getDefault());
-            } else {
-                bundle = options.bundle;
-            }
-
-            if (bundle != null) {
-                String descriptionKey = p.commandDescriptionKey();
-                if (!"".equals(descriptionKey)) {
-                    result = getI18nString(bundle, descriptionKey, p.commandDescription());
-                }
-            }
-        }
-
-        return result;
+     * Sets the usage formatter.
+     *
+     * @param usageFormatter the usage formatter
+     * @throws IllegalArgumentException if the argument is null
+     **/
+    public void setUsageFormatter(IUsageFormatter usageFormatter) {
+        if (usageFormatter == null)
+            throw new IllegalArgumentException("Argument UsageFormatter must not be null");
+        this.usageFormatter = usageFormatter;
     }
 
     /**
-     * @return The internationalized version of the string if available, otherwise
-     * return def.
+     * Returns the usage formatter.
+     *
+     * @return the usage formatter
      */
-    private String getI18nString(ResourceBundle bundle, String key, String def) {
-        String s = bundle != null ? bundle.getString(key) : null;
-        return s != null ? s : def;
+    public IUsageFormatter getUsageFormatter() {
+        return usageFormatter;
     }
 
-    /**
-     * Display the help on System.out.
-     */
-    public void usage() {
-        StringBuilder sb = new StringBuilder();
-        usage(sb);
-        getConsole().println(sb.toString());
+    public Options getOptions() {
+        return options;
+    }
+
+    public Map<IKey, ParameterDescription> getDescriptions() {
+        return descriptions;
+    }
+
+    public IMainParameter getMainParameter() {
+        return mainParameter;
     }
 
     public static Builder newBuilder() {
@@ -1054,6 +1202,11 @@ public class JCommander {
 
         public Builder args(String[] args) {
             this.args = args;
+            return this;
+        }
+
+        public Builder console(Console console) {
+            jCommander.setConsole(console);
             return this;
         }
 
@@ -1138,6 +1291,11 @@ public class JCommander {
             return this;
         }
 
+        public Builder usageFormatter(IUsageFormatter usageFormatter) {
+            jCommander.setUsageFormatter(usageFormatter);
+            return this;
+        }
+
         public JCommander build() {
             if (args != null) {
                 jCommander.parse(args);
@@ -1146,119 +1304,11 @@ public class JCommander {
         }
     }
 
-
-    /**
-     * Store the help in the passed string builder.
-     */
-    public void usage(StringBuilder out) {
-        usage(out, "");
+    public Map<Parameterized, ParameterDescription> getFields() {
+        return fields;
     }
 
-    public void usage(StringBuilder out, String indent) {
-        if (descriptions == null) createDescriptions();
-        boolean hasCommands = !commands.isEmpty();
-        boolean hasOptions = !descriptions.isEmpty();
-
-        //indenting
-        int descriptionIndent = 6;
-        int indentCount = indent.length() + descriptionIndent;
-
-        //
-        // First line of the usage
-        //
-        String programName = this.programName != null ? this.programName.getDisplayName() : "<main class>";
-        StringBuilder mainLine = new StringBuilder();
-        mainLine.append(indent).append("Usage: ").append(programName);
-        if (hasOptions) mainLine.append(" [options]");
-        if (hasCommands) mainLine.append(indent).append(" [command] [command options]");
-        if (mainParameterDescription != null) {
-            mainLine.append(" ").append(mainParameterDescription.getDescription());
-        }
-        wrapDescription(out, indentCount, mainLine.toString());
-        out.append("\n");
-
-        //
-        // Align the descriptions at the "longestName" column
-        //
-        int longestName = 0;
-        List<ParameterDescription> sorted = Lists.newArrayList();
-        for (ParameterDescription pd : fields.values()) {
-            if (!pd.getParameter().hidden()) {
-                sorted.add(pd);
-                // + to have an extra space between the name and the description
-                int length = pd.getNames().length() + 2;
-                if (length > longestName) {
-                    longestName = length;
-                }
-            }
-        }
-
-        //
-        // Sort the options
-        //
-        Collections.sort(sorted, getParameterDescriptionComparator());
-
-        //
-        // Display all the names and descriptions
-        //
-        if (sorted.size() > 0) out.append(indent).append("  Options:\n");
-        for (ParameterDescription pd : sorted) {
-            WrappedParameter parameter = pd.getParameter();
-            out.append(indent).append("  "
-                    + (parameter.required() ? "* " : "  ")
-                    + pd.getNames()
-                    + "\n");
-            wrapDescription(out, indentCount, s(indentCount) + pd.getDescription());
-            Object def = pd.getDefault();
-            if (pd.isDynamicParameter()) {
-                out.append("\n" + s(indentCount))
-                        .append("Syntax: " + parameter.names()[0]
-                                + "key" + parameter.getAssignment()
-                                + "value");
-            }
-            if (def != null && !pd.isHelp()) {
-                String displayedDef = Strings.isStringEmpty(def.toString())
-                        ? "<empty string>"
-                        : def.toString();
-                out.append("\n" + s(indentCount))
-                        .append("Default: " + (parameter.password() ? "********" : displayedDef));
-            }
-            Class<?> type = pd.getParameterized().getType();
-            if (type.isEnum()) {
-                out.append("\n" + s(indentCount))
-                        .append("Possible Values: " + EnumSet.allOf((Class<? extends Enum>) type));
-            }
-            out.append("\n");
-        }
-
-        //
-        // If commands were specified, show them as well
-        //
-        if (hasCommands) {
-            out.append(indent + "  Commands:\n");
-            // The magic value 3 is the number of spaces between the name of the option
-            // and its description
-            for (Map.Entry<ProgramName, JCommander> commands : this.commands.entrySet()) {
-                Object arg = commands.getValue().getObjects().get(0);
-                Parameters p = arg.getClass().getAnnotation(Parameters.class);
-                if (p == null || !p.hidden()) {
-                    ProgramName progName = commands.getKey();
-                    String dispName = progName.getDisplayName();
-                    String description = getCommandDescription(progName.getName());
-                    wrapDescription(out, indentCount + descriptionIndent,
-                            indent + "    " + dispName + "      " + description);
-                    out.append("\n");
-
-                    // Options for this command
-                    JCommander jc = findCommandByAlias(progName.getName());
-                    jc.usage(out, indent + "      ");
-                    out.append("\n");
-                }
-            }
-        }
-    }
-
-    private Comparator<? super ParameterDescription> getParameterDescriptionComparator() {
+    public Comparator<? super ParameterDescription> getParameterDescriptionComparator() {
         return options.parameterDescriptionComparator;
     }
 
@@ -1274,35 +1324,8 @@ public class JCommander {
         return options.columnSize;
     }
 
-    /**
-     * Wrap a potentially long line to {@link #getColumnSize()}.
-     *
-     * @param out         the output
-     * @param indent      the indentation in spaces for lines after the first line.
-     * @param description the text to wrap. No extra spaces are inserted before {@code
-     *                    description}. If the first line needs to be indented prepend the
-     *                    correct number of spaces to {@code description}.
-     */
-    private void wrapDescription(StringBuilder out, int indent, String description) {
-        int max = getColumnSize();
-        String[] words = description.split(" ");
-        int current = 0;
-        int i = 0;
-        while (i < words.length) {
-            String word = words[i];
-            if (word.length() > max || current + 1 + word.length() <= max) {
-                out.append(word);
-                current += word.length();
-                if (i != words.length - 1) {
-                    out.append(" ");
-                    current++;
-                }
-            } else {
-                out.append("\n").append(s(indent)).append(word).append(" ");
-                current = indent + 1 + word.length();
-            }
-            i++;
-        }
+    public ResourceBundle getBundle() {
+        return options.bundle;
     }
 
     /**
@@ -1317,8 +1340,8 @@ public class JCommander {
     /**
      * @return the main parameter description or null if none is defined.
      */
-    public ParameterDescription getMainParameter() {
-        return mainParameterDescription;
+    public ParameterDescription getMainParameterValue() {
+        return mainParameter == null ? null : mainParameter.description;
     }
 
     private void p(String string) {
@@ -1389,11 +1412,11 @@ public class JCommander {
         }
 
         IStringConverter<?> converter = null;
-        if (type.isAssignableFrom(List.class)) {
+        if (type.isAssignableFrom(List.class) || type.isAssignableFrom(Set.class)) {
             // If a list converter was specified, pass the value to it for direct conversion
             converter = tryInstantiateConverter(optionName, annotation.listConverter());
         }
-        if (type.isAssignableFrom(List.class) && converter == null) {
+        if ((type.isAssignableFrom(List.class) || type.isAssignableFrom(Set.class)) && converter == null) {
             // No list converter: use the single value converter and pass each parsed value to it individually
             final IParameterSplitter splitter = tryInstantiateConverter(null, annotation.splitter());
             converter = new DefaultListConverter(splitter, new IStringConverter() {
@@ -1509,8 +1532,18 @@ public class JCommander {
 
     public Map<String, JCommander> getCommands() {
         Map<String, JCommander> res = Maps.newLinkedHashMap();
+
         for (Map.Entry<ProgramName, JCommander> entry : commands.entrySet()) {
             res.put(entry.getKey().name, entry.getValue());
+        }
+        return res;
+    }
+
+    public Map<ProgramName, JCommander> getRawCommands() {
+        Map<ProgramName, JCommander> res = Maps.newLinkedHashMap();
+
+        for (Map.Entry<ProgramName, JCommander> entry : commands.entrySet()) {
+            res.put(entry.getKey(), entry.getValue());
         }
         return res;
     }
@@ -1568,7 +1601,7 @@ public class JCommander {
     /*
     * Reverse lookup JCommand object by command's name or its alias
     */
-    private JCommander findCommandByAlias(String commandOrAlias) {
+    public JCommander findCommandByAlias(String commandOrAlias) {
         ProgramName progName = findProgramName(commandOrAlias);
         if (progName == null) {
             return null;
@@ -1585,7 +1618,7 @@ public class JCommander {
     /**
      * Encapsulation of either a main application or an individual command.
      */
-    private static final class ProgramName implements IKey {
+    public static final class ProgramName implements IKey {
         private final String name;
         private final List<String> aliases;
 
@@ -1599,7 +1632,7 @@ public class JCommander {
             return name;
         }
 
-        private String getDisplayName() {
+        public String getDisplayName() {
             StringBuilder sb = new StringBuilder();
             sb.append(name);
             if (!aliases.isEmpty()) {

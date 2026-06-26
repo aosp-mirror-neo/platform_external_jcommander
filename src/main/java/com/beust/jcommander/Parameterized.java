@@ -4,15 +4,9 @@ import com.beust.jcommander.internal.Lists;
 import com.beust.jcommander.internal.Sets;
 
 import java.lang.annotation.Annotation;
-import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
-import java.lang.reflect.ParameterizedType;
-import java.lang.reflect.Type;
-import java.util.Collections;
-import java.util.List;
-import java.util.Set;
+import java.lang.reflect.*;
+import java.util.*;
+import java.util.stream.Collectors;
 
 /**
  * Encapsulate a field or a method annotated with @Parameter or @DynamicParameter
@@ -34,7 +28,11 @@ public class Parameterized {
     this.method = method;
     this.field = field;
     if (this.field != null) {
-      setFieldAccessible(this.field);
+      if(pd == null) {
+        setFieldAccessible(this.field);
+      } else {
+        setFieldAccessibleWithoutFinalCheck(this.field);
+      }
     }
     parametersDelegate = pd;
   }
@@ -73,7 +71,7 @@ public class Parameterized {
    * Given an object return the set of classes that it extends
    * or implements.
    *
-   * @param arg object to describe
+   * @param inputClass object to describe
    * @return set of classes that are implemented or extended by that object
    */
   private static Set<Class<?>> describeClassTree(Class<?> inputClass) {
@@ -99,6 +97,9 @@ public class Parameterized {
     // and all of its parent types
     Set<Class<?>> types = describeClassTree(rootClass);
 
+    Set<Method> bridgeOrSyntheticMethods = new HashSet<>();
+    Map<String, Parameterized> methods = new HashMap<>();
+
     // analyze each type
     for(Class<?> cls : types) {
 
@@ -121,24 +122,52 @@ public class Parameterized {
 
       // check methods
       for (Method m : cls.getDeclaredMethods()) {
-        m.setAccessible(true);
-        Annotation annotation = m.getAnnotation(Parameter.class);
-        Annotation delegateAnnotation = m.getAnnotation(ParametersDelegate.class);
-        Annotation dynamicParameter = m.getAnnotation(DynamicParameter.class);
-        if (annotation != null) {
-          result.add(new Parameterized(new WrappedParameter((Parameter) annotation), null,
-                  null, m));
-        } else if (dynamicParameter != null) {
-          result.add(new Parameterized(new WrappedParameter((DynamicParameter) dynamicParameter), null,
-                  null, m));
-        } else if (delegateAnnotation != null) {
-          result.add(new Parameterized(null, (ParametersDelegate) delegateAnnotation,
-                  null, m));
+        // Ignore bridge and synthetic methods for now
+        if (m.isBridge() || m.isSynthetic()) {
+          continue;
+        }
+
+        Parameterized parameterized = createParameterizedFromMethod(m);
+        if (parameterized != null) {
+          methods.put(m.getName(), parameterized);
         }
       }
+
+      // Accumulate the bridge and synthetic methods to check later
+      bridgeOrSyntheticMethods.addAll(Arrays.stream(cls.getDeclaredMethods())
+        .filter(method -> method.isBridge() || method.isSynthetic())
+        .collect(Collectors.toList()));
     }
 
+    // If there are any bridge or synthetic methods that do not have a name which is already present, add them to the
+    // methods map. Otherwise, the non-bridge or non-synthetic method of the same name will take precedence
+    bridgeOrSyntheticMethods.stream()
+      .map(Parameterized::createParameterizedFromMethod)
+      .filter(Objects::nonNull)
+      .forEach(parameterized -> methods.putIfAbsent(parameterized.method.getName(), parameterized));
+
+    result.addAll(methods.values());
+
     return result;
+  }
+
+  private static Parameterized createParameterizedFromMethod(Method m) {
+    m.setAccessible(true);
+    Annotation annotation = m.getAnnotation(Parameter.class);
+    Annotation delegateAnnotation = m.getAnnotation(ParametersDelegate.class);
+    Annotation dynamicParameter = m.getAnnotation(DynamicParameter.class);
+    if (annotation != null) {
+      return new Parameterized(new WrappedParameter((Parameter) annotation), null,
+              null, m);
+    } else if (dynamicParameter != null) {
+      return new Parameterized(new WrappedParameter((DynamicParameter) dynamicParameter), null,
+              null, m);
+    } else if (delegateAnnotation != null) {
+      return new Parameterized(null, (ParametersDelegate) delegateAnnotation,
+              null, m);
+    }
+
+    return null;
   }
 
   public WrappedParameter getWrappedParameter() {
@@ -165,8 +194,7 @@ public class Parameterized {
     try {
       if (method != null) {
         if (getter == null) {
-            getter = method.getDeclaringClass()
-                .getMethod("g" + method.getName().substring(1));
+          setGetter(object);
         }
         return getter.invoke(object);
       } else {
@@ -190,6 +218,22 @@ public class Parameterized {
       }
       return result;
     }
+  }
+
+  private void setGetter(Object object) throws IllegalAccessException, InvocationTargetException, NoSuchMethodException {
+    if(Boolean.class.getSimpleName().toLowerCase().equals(getType().getName())){
+      // try is<fieldname> notation
+      try {
+        getter = object.getClass()
+                .getMethod("is" + method.getName().substring(3));
+        // we have found a is<fieldname> getter we can return
+        return;
+      } catch (NoSuchMethodException n){
+        // if not found ignore exception and try with default get<fieldname> below
+      }
+    }
+    getter = object.getClass()
+            .getMethod("g" + method.getName().substring(1));
   }
 
   @Override
@@ -240,6 +284,10 @@ public class Parameterized {
     f.setAccessible(true);
   }
 
+  private static void setFieldAccessibleWithoutFinalCheck(Field f) {
+    f.setAccessible(true);
+  }
+
   private static String errorMessage(Method m, Exception ex) {
     return "Could not invoke " + m + "\n    Reason: " + ex.getMessage();
   }
@@ -258,7 +306,7 @@ public class Parameterized {
       if (ex.getTargetException() instanceof ParameterException) {
         throw (ParameterException) ex.getTargetException();
       } else {
-        throw new ParameterException(errorMessage(method, ex));
+        throw new ParameterException(errorMessage(method, ex), ex.getTargetException());
       }
     }
   }
@@ -291,6 +339,14 @@ public class Parameterized {
         Type cls = p.getActualTypeArguments()[0];
         if (cls instanceof Class) {
           return cls;
+        } else if ( cls instanceof WildcardType) {
+          WildcardType wildcardType = (WildcardType)cls;
+          if (wildcardType.getLowerBounds().length > 0) {
+            return wildcardType.getLowerBounds()[0];
+          }
+          if (wildcardType.getUpperBounds().length > 0) {
+            return wildcardType.getUpperBounds()[0];
+          }
         }
       }
     }
